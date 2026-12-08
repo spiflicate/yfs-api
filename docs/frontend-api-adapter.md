@@ -22,10 +22,13 @@ cookies, and never manufactures browser credentials from client secrets.
 
 ## Response formats
 
-The observed v2 routes return XML without a `format` query parameter. The
-adapter requests that default and passes the response through the existing
-`parseYahooXML` normalizer, so v2 results use the same shape as the canonical
-client. The observed v3 routes return JSON and are modeled separately:
+The observed v2 reads return XML without a `format` query parameter. The adapter
+passes those responses through the existing `parseYahooXML` normalizer, so v2
+results use the same shape as the canonical client. Roster writes use Yahoo's
+observed `format=json_f` response mode. Raw writes return the JSON envelope;
+typed roster writes unwrap `fantasy_content` to return the canonical
+confirmation shape. The observed v3 routes return JSON and are modeled
+separately:
 
 ```ts
 type V2 = FrontendV2Response<MyParsedPayload>;
@@ -61,6 +64,10 @@ Reads are not allowlisted; writes are.
 - Writes also require browser-session authentication. Typed resource writes,
   such as `team(key).roster().date(...).update(moves)`, additionally require
   an API created with `createFrontendApi(client, { access: 'private' })`.
+- Before a roster write, the adapter requests `/fantasy/v3/getCrumb?format=json_f`
+  with the same browser session, then includes the returned crumb and
+  `format=json_f` on the allowlisted v2 roster `PUT`. If Yahoo returns no crumb,
+  the adapter fails before sending the write.
 - v3 routes are read-only.
 
 `client.get(path)` is an unchecked escape hatch for reads the fluent builder
