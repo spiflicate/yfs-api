@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - All releases earlier than `2.1.0` are deprecated and unsupported.
 - Legacy entries remain below for historical reference only.
 
+## [Unreleased]
+
+### Fixed
+
+- The experimental frontend adapter now fetches Yahoo's browser-session crumb
+  before an allowlisted roster `PUT`, and sends it with `format=json_f`.
+
 ## [2.3.0] - 2026-09-25
 
 ### Added
