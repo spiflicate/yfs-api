@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The experimental frontend adapter now fetches Yahoo's browser-session crumb
   before an allowlisted roster `PUT`, and sends it with `format=json_f`.
 
+### Security
+
+- Updated `fast-xml-parser`, `undici`, and Express dependencies to address
+  security advisories.
+
 ## [2.3.0] - 2026-09-25
 
 ### Added
