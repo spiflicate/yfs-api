@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag and release branch
+        id: version
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Release tags must point to a commit on main"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  stage:
+    needs: [validate, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g 'npm@^11.15.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.verify.outputs.artifact }}
+      - name: Stage the verified package on npm
+        shell: bash
+        env:
+          ARTIFACT: ${{ needs.verify.outputs.artifact }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          tarball="./$ARTIFACT.tgz"
+          package=$(tar -xOf "$tarball" package/package.json | jq -er '.name + "@" + .version')
+          if [[ "$package" != "yfs-api@$VERSION" ]]; then
+            echo "::error::Expected yfs-api@$VERSION in $tarball, found $package"
+            exit 1
+          fi
+
+          versions=$(npm view yfs-api versions --json --prefer-online)
+          if jq -e --arg version "$VERSION" 'index($version) != null' <<< "$versions" >/dev/null; then
+            published=$(npm view "$package" dist.shasum --prefer-online)
+            local_shasum=$(sha1sum "$tarball" | cut -d ' ' -f 1)
+            if [[ "$published" != "$local_shasum" ]]; then
+              echo "::error::$package is already on npm with a different tarball"
+              exit 1
+            fi
+            echo "$package is already on npm with the verified tarball." >> "$GITHUB_STEP_SUMMARY"
+          else
+            npm stage publish "$tarball" --provenance --ignore-scripts --tag latest
+            echo "Staged $package. Approve it on npmjs.com (Staged Packages) or with npm stage approve." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  github-release:
+    needs: [verify, stage]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.verify.outputs.artifact }}
+      - name: Create the GitHub release
+        shell: bash
+        env:
+          ARTIFACT: ${{ needs.verify.outputs.artifact }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tarball="$ARTIFACT.tgz"
+          if ! release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets); then
+            gh release create "$GITHUB_REF_NAME" "./$tarball" \
+              --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+            exit 0
+          fi
+
+          digest=$(jq -r --arg tarball "$tarball" '.assets[] | select(.name == $tarball) | .digest // empty' <<< "$release")
+          if [[ -z "$digest" ]]; then
+            gh release upload "$GITHUB_REF_NAME" "./$tarball"
+          elif [[ "$digest" != "sha256:$(sha256sum "$tarball" | cut -d ' ' -f 1)" ]]; then
+            echo "::error::The existing GitHub release asset does not match the verified tarball"
+            exit 1
+          fi
+          if jq -e '.isDraft' <<< "$release" >/dev/null; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false --verify-tag
+          fi
