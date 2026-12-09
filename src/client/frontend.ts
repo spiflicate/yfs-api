@@ -295,10 +295,9 @@ export class YahooFrontendApiClient {
       for (const [key, value] of Object.entries(options.params ?? {})) {
          if (value !== undefined) url.searchParams.set(key, String(value));
       }
-
       const headers: Record<string, string> = {
          Accept:
-            resolved.host === 'neutral'
+            resolved.host === 'neutral' || method !== 'GET'
                ? 'application/json'
                : 'application/xml',
          ...options.headers,
@@ -318,7 +317,12 @@ export class YahooFrontendApiClient {
             resolved.path,
          );
       }
-      if (this.session) headers.Cookie = this.session.cookieHeader;
+      if (this.session) {
+         for (const name of Object.keys(headers)) {
+            if (name.toLowerCase() === 'cookie') delete headers[name];
+         }
+         headers.Cookie = this.session.cookieHeader;
+      }
       if (
          options.body !== undefined &&
          !hasHeader(headers, 'content-type')
@@ -329,16 +333,22 @@ export class YahooFrontendApiClient {
                : 'application/json';
       }
 
+      const signal = options.signal ?? AbortSignal.timeout(this.timeoutMs);
       const init: RequestInit = {
          method,
          headers,
-         signal: options.signal ?? AbortSignal.timeout(this.timeoutMs),
+         signal,
       };
       if (options.body !== undefined) {
          init.body =
             typeof options.body === 'string'
                ? options.body
                : JSON.stringify(options.body);
+      }
+      if (method !== 'GET') {
+         const crumb = await this.fetchWriteCrumb(signal);
+         url.searchParams.set('format', 'json_f');
+         url.searchParams.set('crumb', crumb);
       }
 
       let response: Response;
@@ -375,6 +385,33 @@ export class YahooFrontendApiClient {
          );
       }
    }
+
+   private async fetchWriteCrumb(signal: AbortSignal): Promise<string> {
+      const route = '/fantasy/v3/getCrumb';
+      const response = await this.get<unknown>(route, {
+         access: 'private',
+         params: { format: 'json_f' },
+         signal,
+      });
+      const crumb = extractCrumb(response);
+      if (!crumb) {
+         throw new FrontendApiError(
+            'Yahoo did not provide a write crumb for this browser session',
+            route,
+         );
+      }
+      return crumb;
+   }
+}
+
+function extractCrumb(response: unknown): string | undefined {
+   if (typeof response !== 'object' || response === null) return undefined;
+   if (!('service' in response)) return undefined;
+   const service = response.service;
+   if (typeof service !== 'object' || service === null) return undefined;
+   if (!('crumb' in service)) return undefined;
+   const crumb = service.crumb;
+   return typeof crumb === 'string' && crumb.length > 0 ? crumb : undefined;
 }
 
 class FrontendResourceTransport implements HttpTransport {
@@ -400,15 +437,26 @@ class FrontendResourceTransport implements HttpTransport {
       });
    }
 
-   put<T = unknown>(
+   async put<T = unknown>(
       path: string,
       body?: Record<string, unknown> | string,
    ): Promise<T | undefined> {
       const route = frontendResourcePath(path);
       this.assertPrivateAccess(route);
-      return this.client.put<T>(route, body, {
-         access: this.access,
-      });
+      const response = await this.client.put<T | { fantasy_content: T }>(
+         route,
+         body,
+         { access: this.access },
+      );
+      // Match the canonical resource response when Yahoo returns json_f.
+      if (
+         typeof response === 'object' &&
+         response !== null &&
+         'fantasy_content' in response
+      ) {
+         return response.fantasy_content;
+      }
+      return response;
    }
 
    delete<T = unknown>(path: string): Promise<T | undefined> {

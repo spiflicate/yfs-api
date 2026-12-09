@@ -43,6 +43,9 @@ async function privateFrontendRead(
       authentication: 'browser-session',
       session: { cookieHeader },
    });
+   // Allowlisted roster writes through this client fetch the session crumb
+   // automatically. A typed write also requires createFrontendApi(client,
+   // { access: 'private' }) and returns the unwrapped confirmation.
    const league = await client.get('/fantasy/v2/league/223.l.12345', {
       access: 'private',
    });

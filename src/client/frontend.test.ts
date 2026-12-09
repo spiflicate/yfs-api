@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, mock, test } from 'bun:test';
 import { RosterMoveBuilder } from '../resources/builders/roster-move-builder.js';
 import {
    createFrontendApi,
@@ -116,47 +116,95 @@ describe('Yahoo frontend API adapter', () => {
    });
 
    test('sends typed resource writes with the browser session to the read-write host', async () => {
-      let requestUrl: URL | undefined;
-      let requestInit: RequestInit | undefined;
+      const requests: Array<{ url: URL; init: RequestInit | undefined }> =
+         [];
       const client = new YahooFrontendApiClient({
          authentication: 'browser-session',
          session: { cookieHeader: 'session=secret' },
          fetch: async (url, init) => {
-            requestUrl = url;
-            requestInit = init;
-            return new Response(
-               '<fantasy_content><confirmation><status>success</status></confirmation></fantasy_content>',
-               { headers: { 'content-type': 'application/xml' } },
-            );
+            requests.push({ url, init });
+            if (url.pathname === '/fantasy/v3/getCrumb') {
+               return Response.json({ service: { crumb: 'write-crumb' } });
+            }
+            return Response.json({
+               fantasy_content: { confirmation: { status: 'success' } },
+            });
          },
       });
 
-      await createFrontendApi(client, { access: 'private' })
+      const response = await createFrontendApi(client, {
+         access: 'private',
+      })
          .team('223.l.1.t.1')
          .roster()
          .date('2026-09-23')
          .update(new RosterMoveBuilder().movePlayer('223.p.1', 'BN'));
-      expect(requestInit?.method).toBe('PUT');
-      expect(requestUrl?.toString()).toBe(
-         'https://pub-api-rw.fantasysports.yahoo.com/fantasy/v2/team/223.l.1.t.1/roster;date=2026-09-23',
+      expect(response).toEqual({ confirmation: { status: 'success' } });
+      expect(requests).toHaveLength(2);
+      expect(requests[0]?.url.toString()).toBe(
+         'https://pub-api.fantasysports.yahoo.com/fantasy/v3/getCrumb?format=json_f',
       );
-      expect(requestInit?.headers).toMatchObject({
-         Accept: 'application/xml',
+      expect(requests[0]?.init?.method).toBe('GET');
+      expect(requests[0]?.init?.headers).toMatchObject({
+         Accept: 'application/json',
+         Cookie: 'session=secret',
+      });
+      expect(requests[1]?.init?.method).toBe('PUT');
+      expect(requests[1]?.url.toString()).toBe(
+         'https://pub-api-rw.fantasysports.yahoo.com/fantasy/v2/team/223.l.1.t.1/roster;date=2026-09-23?format=json_f&crumb=write-crumb',
+      );
+      expect(requests[1]?.init?.headers).toMatchObject({
+         Accept: 'application/json',
          Cookie: 'session=secret',
          'Content-Type': 'application/xml',
       });
    });
 
    test('sends raw roster writes with the browser session to the read-write host', async () => {
-      let requestUrl: URL | undefined;
-      let requestInit: RequestInit | undefined;
+      const requests: Array<{ url: URL; init: RequestInit | undefined }> =
+         [];
       const client = new YahooFrontendApiClient({
          authentication: 'browser-session',
          session: { cookieHeader: 'session=secret' },
          fetch: async (url, init) => {
-            requestUrl = url;
-            requestInit = init;
+            requests.push({ url, init });
+            if (url.pathname === '/fantasy/v3/getCrumb') {
+               return Response.json({ service: { crumb: 'write-crumb' } });
+            }
             return new Response(null, { status: 204 });
+         },
+      });
+
+      await expect(
+         client.put(
+            '/fantasy/v2/team/223.l.1.t.1/roster;date=2026-09-23',
+            '<fantasy_content />',
+            { access: 'private', headers: { cookie: 'session=other' } },
+         ),
+      ).resolves.toBeUndefined();
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.init?.method).toBe('PUT');
+      expect(requests[1]?.url.toString()).toBe(
+         'https://pub-api-rw.fantasysports.yahoo.com/fantasy/v2/team/223.l.1.t.1/roster;date=2026-09-23?format=json_f&crumb=write-crumb',
+      );
+      expect(requests[1]?.init?.headers).toMatchObject({
+         Cookie: 'session=secret',
+         'Content-Type': 'application/xml',
+      });
+      expect(new Headers(requests[1]?.init?.headers).get('cookie')).toBe(
+         'session=secret',
+      );
+      expect(requests[1]?.init?.body).toBe('<fantasy_content />');
+   });
+
+   test('does not send a roster write when Yahoo supplies no browser-session crumb', async () => {
+      const requestUrls: URL[] = [];
+      const client = new YahooFrontendApiClient({
+         authentication: 'browser-session',
+         session: { cookieHeader: 'session=secret' },
+         fetch: async (url) => {
+            requestUrls.push(url);
+            return Response.json({ service: { crumb: null } });
          },
       });
 
@@ -166,16 +214,12 @@ describe('Yahoo frontend API adapter', () => {
             '<fantasy_content />',
             { access: 'private' },
          ),
-      ).resolves.toBeUndefined();
-      expect(requestInit?.method).toBe('PUT');
-      expect(requestUrl?.toString()).toBe(
-         'https://pub-api-rw.fantasysports.yahoo.com/fantasy/v2/team/223.l.1.t.1/roster;date=2026-09-23',
-      );
-      expect(requestInit?.headers).toMatchObject({
-         Cookie: 'session=secret',
-         'Content-Type': 'application/xml',
+      ).rejects.toMatchObject({
+         message:
+            'Yahoo did not provide a write crumb for this browser session',
       });
-      expect(requestInit?.body).toBe('<fantasy_content />');
+      expect(requestUrls).toHaveLength(1);
+      expect(requestUrls[0]?.pathname).toBe('/fantasy/v3/getCrumb');
    });
 
    test('rejects raw writes to routes outside the write allowlist before fetch', async () => {
@@ -324,6 +368,25 @@ describe('Yahoo frontend API adapter', () => {
             'OAuth bearer tokens are not supported by the frontend adapter',
       });
       expect(called).toBe(false);
+   });
+
+   test('rejects a roster write with an OAuth header before fetching a crumb', async () => {
+      const fetch = mock(async () => Response.json({}));
+      const client = new YahooFrontendApiClient({
+         authentication: 'browser-session',
+         session: { cookieHeader: 'session=secret' },
+         fetch,
+      });
+
+      await expect(
+         client.put('/fantasy/v2/team/223.l.1.t.1/roster', '<x />', {
+            headers: { Authorization: 'Bearer token' },
+         }),
+      ).rejects.toMatchObject({
+         message:
+            'OAuth bearer tokens are not supported by the frontend adapter',
+      });
+      expect(fetch).not.toHaveBeenCalled();
    });
 
    test('reports authentication-required responses without exposing the body', async () => {
