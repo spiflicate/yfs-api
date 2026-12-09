@@ -5,6 +5,11 @@ on:
     branches: [dev, main]
   pull_request:
     branches: [dev, main]
+  workflow_call:
+    outputs:
+      artifact:
+        description: Name of the verified npm package artifact
+        value: ${{ jobs.package.outputs.artifact }}
 
 permissions:
   contents: read
@@ -12,6 +17,8 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-latest
+    outputs:
+      artifact: ${{ steps.package.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,10 +32,15 @@ jobs:
       - run: SKIP_INTEGRATION_TESTS=true bun run test:integration
       - run: SKIP_INTEGRATION_TESTS=true bun run test:integration:destructive
       - run: bun run check:package
+      - name: Identify the verified tarball
+        id: package
+        run: |
+          artifact=$(node -p 'const pkg = require("./package.json"); `${pkg.name}-${pkg.version}`')
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: yfs-api-2.3.1
-          path: yfs-api-2.3.1.tgz
+          name: ${{ steps.package.outputs.artifact }}
+          path: ${{ steps.package.outputs.artifact }}.tgz
           if-no-files-found: error
 
   node-smoke:
@@ -44,8 +56,10 @@ jobs:
           node-version: ${{ matrix.node }}
       - uses: actions/download-artifact@v4
         with:
-          name: yfs-api-2.3.1
+          name: ${{ needs.package.outputs.artifact }}
       - run: mkdir package-smoke
-      - run: npm install --prefix package-smoke --ignore-scripts --no-audit --no-fund "$GITHUB_WORKSPACE/yfs-api-2.3.1.tgz"
+      - run: npm install --prefix package-smoke --ignore-scripts --no-audit --no-fund "$GITHUB_WORKSPACE/$ARTIFACT.tgz"
+        env:
+          ARTIFACT: ${{ needs.package.outputs.artifact }}
       - run: cp tests/package/runtime.mjs package-smoke/runtime.mjs
       - run: node package-smoke/runtime.mjs
