@@ -1,8 +1,9 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { afterEach, describe, expect, mock, test } from 'bun:test';
 import { RosterMoveBuilder } from '../resources/builders/roster-move-builder.js';
 import {
    createFrontendApi,
    FrontendApiError,
+   isFrontendRateLimited,
    resolveFrontendRoute,
    YahooFrontendApiClient,
 } from './frontend.js';
@@ -496,5 +497,215 @@ describe('Yahoo frontend API adapter', () => {
             'Private frontend reads require browser-session authentication',
       });
       expect(called).toBe(false);
+   });
+});
+
+async function rejection(
+   promise: Promise<unknown>,
+): Promise<FrontendApiError> {
+   const error = await promise.then(
+      () => {
+         throw new Error('Expected the request to fail');
+      },
+      (reason: unknown) => reason,
+   );
+   if (!(error instanceof FrontendApiError)) throw error;
+   return error;
+}
+
+describe('Yahoo frontend API adapter: fetch, errors, and timeout contract', () => {
+   const originalFetch = globalThis.fetch;
+   afterEach(() => {
+      globalThis.fetch = originalFetch;
+   });
+
+   test('calls the default global fetch without rebinding it to the client', async () => {
+      // workerd throws "Illegal invocation" when fetch runs with a foreign `this`.
+      const receivers: unknown[] = [];
+      globalThis.fetch = Object.assign(
+         function (this: unknown): Promise<Response> {
+            receivers.push(this);
+            if (this !== undefined && this !== globalThis) {
+               return Promise.reject(new TypeError('Illegal invocation'));
+            }
+            return Promise.resolve(
+               new Response(V2_GAME_FIXTURE, {
+                  headers: { 'content-type': 'application/xml' },
+               }),
+            );
+         },
+         { preconnect: originalFetch.preconnect },
+      );
+      const client = new YahooFrontendApiClient();
+
+      await expect(client.get('/fantasy/v2/game/nhl')).resolves.toEqual({
+         game: { gameKey: 'nhl' },
+      });
+      expect(receivers).toHaveLength(1);
+   });
+
+   test('keeps the thrown fetch error as the cause of a network error', async () => {
+      const failure = new TypeError('getaddrinfo ENOTFOUND');
+      const client = new YahooFrontendApiClient({
+         fetch: async () => {
+            throw failure;
+         },
+      });
+
+      const error = await rejection(client.get('/fantasy/v2/game/nhl'));
+      expect(error).toMatchObject({
+         kind: 'network',
+         route: '/fantasy/v2/game/nhl',
+         message: 'Frontend API request failed: getaddrinfo ENOTFOUND',
+      });
+      expect(error.status).toBeUndefined();
+      expect(error.cause).toBe(failure);
+   });
+
+   test('reports an expired client deadline as a timeout', async () => {
+      const client = new YahooFrontendApiClient({
+         timeoutMs: 1,
+         fetch: (_url, init) =>
+            new Promise<Response>((_resolve, reject) => {
+               init?.signal?.addEventListener('abort', () =>
+                  reject(init.signal?.reason),
+               );
+            }),
+      });
+
+      const error = await rejection(client.get('/fantasy/v2/game/nhl'));
+      expect(error).toMatchObject({ kind: 'timeout' });
+      expect(error.cause).toBeInstanceOf(DOMException);
+      expect(error.cause).toMatchObject({ name: 'TimeoutError' });
+   });
+
+   test('reports a caller abort as aborted, not as a timeout', async () => {
+      const controller = new AbortController();
+      const client = new YahooFrontendApiClient({
+         fetch: (_url, init) =>
+            new Promise<Response>((_resolve, reject) => {
+               init?.signal?.addEventListener('abort', () =>
+                  reject(init.signal?.reason),
+               );
+               controller.abort();
+            }),
+      });
+
+      await expect(
+         client.get('/fantasy/v2/game/nhl', { signal: controller.signal }),
+      ).rejects.toMatchObject({ kind: 'aborted' });
+   });
+
+   test('classifies HTTP, parse, route, and request failures', async () => {
+      const httpClient = new YahooFrontendApiClient({
+         fetch: async () => new Response('', { status: 500 }),
+      });
+      await expect(
+         httpClient.get('/fantasy/v2/game/nhl'),
+      ).rejects.toMatchObject({ kind: 'http', status: 500 });
+
+      const parseClient = new YahooFrontendApiClient({
+         fetch: async () =>
+            new Response('{not json', {
+               headers: { 'content-type': 'application/json' },
+            }),
+      });
+      const parseError = await rejection(
+         parseClient.get('/fantasy/v3/getCrumb'),
+      );
+      expect(parseError).toMatchObject({ kind: 'parse', status: 200 });
+      expect(parseError.cause).toBeInstanceOf(SyntaxError);
+
+      const fetch = mock(async () => Response.json({}));
+      const client = new YahooFrontendApiClient({ fetch });
+      await expect(
+         client.get('/fantasy/v1/game/nhl'),
+      ).rejects.toMatchObject({
+         kind: 'route',
+      });
+      await expect(
+         client.get('/fantasy/v2/game/nhl', {
+            headers: { Authorization: 'Bearer token' },
+         }),
+      ).rejects.toMatchObject({ kind: 'request' });
+      expect(() => resolveFrontendRoute('GET', '/other')).toThrow(
+         expect.objectContaining({ kind: 'route' }),
+      );
+      expect(fetch).not.toHaveBeenCalled();
+   });
+
+   test('exposes Retry-After seconds and treats 429 and 999 as rate limits', async () => {
+      // Response rejects statuses above 599, but Yahoo's network responses can
+      // carry 999, so override the status on a constructed error response.
+      const httpResponse = (
+         status: number,
+         headers?: Record<string, string>,
+      ) =>
+         Object.defineProperty(
+            new Response('', { status: Math.min(status, 599), headers }),
+            'status',
+            { value: status },
+         );
+      const respond = (status: number, headers?: Record<string, string>) =>
+         rejection(
+            new YahooFrontendApiClient({
+               fetch: async () => httpResponse(status, headers),
+            }).get('/fantasy/v2/game/nhl'),
+         );
+
+      const limited = await respond(429, { 'Retry-After': '30' });
+      expect(limited).toMatchObject({ kind: 'http', retryAfter: 30 });
+      expect(isFrontendRateLimited(limited)).toBe(true);
+
+      const dated = await respond(429, {
+         'Retry-After': new Date(Date.now() + 120_000).toUTCString(),
+      });
+      expect(dated.retryAfter).toBeGreaterThanOrEqual(118);
+      expect(dated.retryAfter).toBeLessThanOrEqual(120);
+
+      const throttled = await respond(999);
+      expect(throttled).toMatchObject({ kind: 'http', status: 999 });
+      expect(throttled.retryAfter).toBeUndefined();
+      expect(isFrontendRateLimited(throttled)).toBe(true);
+
+      expect(isFrontendRateLimited(await respond(503))).toBe(false);
+      expect(isFrontendRateLimited(new Error('HTTP 429'))).toBe(false);
+   });
+
+   test('keeps the 2.3 constructor signature', () => {
+      const error = new FrontendApiError('failed', '/fantasy/v2/game', 502);
+      expect(error).toMatchObject({
+         name: 'FrontendApiError',
+         route: '/fantasy/v2/game',
+         status: 502,
+         kind: 'http',
+      });
+      expect(new FrontendApiError('bad', '/x').kind).toBe('request');
+   });
+
+   test('sends no client deadline when timeoutMs is 0 or Infinity', async () => {
+      for (const timeoutMs of [0, Number.POSITIVE_INFINITY]) {
+         let signal: AbortSignal | null | undefined = null;
+         const client = new YahooFrontendApiClient({
+            timeoutMs,
+            fetch: async (_url, init) => {
+               signal = init?.signal;
+               return Response.json({ service: {} });
+            },
+         });
+
+         await expect(client.get('/fantasy/v3/getCrumb')).resolves.toEqual({
+            service: {},
+         });
+         expect(signal).toBeUndefined();
+      }
+   });
+
+   test('rejects an invalid timeoutMs at construction', () => {
+      for (const timeoutMs of [-1, Number.NaN]) {
+         expect(() => new YahooFrontendApiClient({ timeoutMs })).toThrow(
+            'timeoutMs must be a non-negative number',
+         );
+      }
    });
 });

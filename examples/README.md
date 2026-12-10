@@ -9,5 +9,6 @@ These examples import only from the package root and are compiled by
 - `04-roster-confirmation.ts`: roster write confirmation or `undefined`
 - `05-raw-xml.ts`: unparsed XML access
 - `06-frontend-adapter.ts`: experimental frontend API routes with optional internal browser-cookie tooling
+- `08-frontend-retrying-fetch.ts`: a retrying `fetch` wrapper for the frontend adapter, with per-attempt timeouts
 
 Examples are not run by CI and do not contain credentials.

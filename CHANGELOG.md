@@ -13,6 +13,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `FrontendApiError` now has a `kind` (`route`, `request`, `timeout`,
+  `aborted`, `network`, `http`, or `parse`), keeps the thrown `fetch` error as
+  `cause`, and exposes `retryAfter` seconds from Yahoo's `Retry-After` header.
+- `isFrontendRateLimited(error)` recognizes HTTP `429` and Yahoo's `999`
+  throttling status.
+- `YahooFrontendApiClient` accepts `timeoutMs: 0` or `Infinity` to send no
+  deadline, so a retrying `fetch` wrapper can own per-attempt timeouts.
+- Documentation of the frontend timeout and retry contract, with a retrying
+  `fetch` example.
+
+### Fixed
+
+- The frontend adapter no longer calls the default global `fetch` as a method
+  of the client, which threw "Illegal invocation" in Cloudflare Workers.
+
+### Changed
+
+- `YahooFrontendApiClient` rejects a negative or `NaN` `timeoutMs` when it is
+  created. Such values previously made every request fail.
+
 ## [2.3.1] - 2026-12-08
 
 ### Fixed

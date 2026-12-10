@@ -107,8 +107,12 @@ Transaction DTOs describe read responses only.
 frontend routes. They are separate from the OAuth client and not a supported
 Yahoo API. Reads under `/fantasy/v2/` and `/fantasy/v3/` are sent as-is; writes
 are limited to an internal allowlist (currently the roster `PUT`) and require
-a user-supplied browser session. See
-[docs/frontend-api-adapter.md](docs/frontend-api-adapter.md).
+a user-supplied browser session. The adapter never retries; to retry, pass a
+wrapped `fetch` and set `timeoutMs: 0` so the wrapper owns per-attempt
+timeouts. Failures are `FrontendApiError`s with a `kind` (such as `timeout`,
+`network`, or `http`), the original `cause`, and `retryAfter` when Yahoo sends
+one. See [docs/frontend-api-adapter.md](docs/frontend-api-adapter.md) and
+[examples/08-frontend-retrying-fetch.ts](examples/08-frontend-retrying-fetch.ts).
 
 ## Raw XML
 
@@ -122,7 +126,8 @@ OAuth state request type, `Config`, `TokenStorage`, `RequestOptions`, error
 classes and guards, common key/scalar types, normalized DTOs,
 `RosterMoveBuilder`, `RosterCoverageOptions`, `parseYahooXML`, and the
 experimental frontend adapter (`YahooFrontendApiClient`, `createFrontendApi`,
-`resolveFrontendRoute`, `FrontendApiError`, and their types).
+`resolveFrontendRoute`, `FrontendApiError`, `isFrontendRateLimited`, and their
+types).
 
 ## Development
 
