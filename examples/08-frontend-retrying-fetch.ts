@@ -14,8 +14,24 @@ const MAX_RETRY_AFTER_MS = 30_000;
 const YAHOO_THROTTLE_STATUS = 999;
 const YAHOO_THROTTLE_DELAY_MS = 10_000;
 
-const sleep = (ms: number): Promise<void> =>
-   new Promise((resolve) => setTimeout(resolve, ms));
+/** Waits `ms`, or rejects with the abort reason as soon as `signal` aborts. */
+function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+   return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+         reject(signal.reason);
+         return;
+      }
+      const onAbort = (): void => {
+         clearTimeout(timer);
+         reject(signal?.reason);
+      };
+      const timer = setTimeout(() => {
+         signal?.removeEventListener('abort', onAbort);
+         resolve();
+      }, ms);
+      signal?.addEventListener('abort', onAbort, { once: true });
+   });
+}
 
 /** Full jitter: a random delay up to the exponential backoff ceiling. */
 const backoff = (attempt: number): number =>
@@ -24,9 +40,13 @@ const backoff = (attempt: number): number =>
 function retryAfterMs(response: Response): number | undefined {
    const value = response.headers.get('retry-after');
    if (value === null) return undefined;
-   const seconds = /^\d+$/.test(value.trim())
-      ? Number(value)
-      : (Date.parse(value) - Date.now()) / 1000;
+   const trimmed = value.trim();
+   // Only delta-seconds or an HTTP date; Date.parse reads "-5" as a past date.
+   const seconds = /^\d+$/.test(trimmed)
+      ? Number(trimmed)
+      : /^[A-Za-z]{3}, /.test(trimmed)
+        ? (Date.parse(trimmed) - Date.now()) / 1000
+        : Number.NaN;
    if (!Number.isFinite(seconds)) return undefined;
    return Math.min(Math.max(0, seconds * 1000), MAX_RETRY_AFTER_MS);
 }
@@ -40,6 +60,7 @@ function retryAfterMs(response: Response): number | undefined {
  * - 5xx, 429, and network errors retry with jittered exponential backoff.
  * - 429 honors `Retry-After`, capped at `MAX_RETRY_AFTER_MS`.
  * - Yahoo's 999 gets at most one late retry, never an immediate one.
+ * - A caller abort ends the wait at once, including a backoff sleep.
  *
  * Every allowlisted frontend write is a roster `PUT`, which is idempotent, so
  * retrying a request whose outcome is unknown does not apply a change twice.
@@ -62,14 +83,14 @@ function retryingFetch(baseFetch: FetchLike): FetchLike {
             // A caller abort is final; a per-attempt timeout or network error
             // is retried.
             if (init?.signal?.aborted || last) throw error;
-            await sleep(backoff(attempt));
+            await sleep(backoff(attempt), init?.signal);
             continue;
          }
 
          if (response.status === YAHOO_THROTTLE_STATUS) {
             if (throttleRetried || last) return response;
             throttleRetried = true;
-            await sleep(YAHOO_THROTTLE_DELAY_MS);
+            await sleep(YAHOO_THROTTLE_DELAY_MS, init?.signal);
             continue;
          }
          if (last || (response.status !== 429 && response.status < 500)) {
@@ -79,6 +100,7 @@ function retryingFetch(baseFetch: FetchLike): FetchLike {
             response.status === 429
                ? (retryAfterMs(response) ?? backoff(attempt))
                : backoff(attempt),
+            init?.signal,
          );
       }
    };

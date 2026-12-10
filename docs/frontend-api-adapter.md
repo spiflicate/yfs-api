@@ -85,12 +85,14 @@ when Yahoo answered, and a `kind`:
 | `request` | The request was rejected locally (authentication mode or headers).   |
 | `timeout` | The deadline (`timeoutMs`, or a timeout `signal`) expired.           |
 | `aborted` | The caller's `signal` was aborted.                                   |
-| `network` | `fetch` threw for another reason, such as DNS or a connection reset. |
+| `network` | `fetch` or the body read failed for another reason, such as DNS.     |
 | `http`    | Yahoo answered with a non-2xx status.                                |
-| `parse`   | The body could not be parsed, or Yahoo returned no write crumb.      |
+| `parse`   | The body was read but not parsed, or Yahoo returned no write crumb.  |
 
-When `fetch` throws, the original error is kept as `cause`. HTTP errors carry
-`retryAfter` in seconds when Yahoo sends a `Retry-After` header.
+When `fetch`, the body read, or parsing throws, the original error is kept as
+`cause`. HTTP errors carry `retryAfter` in seconds when Yahoo sends a
+`Retry-After` header as delta-seconds or an HTTP date; other values are
+ignored.
 `isFrontendRateLimited(error)` is true for HTTP `429` and for Yahoo's
 non-standard `999` throttling status.
 

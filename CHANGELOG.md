@@ -32,8 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `timeoutMs: 0` on `YahooFrontendApiClient` now sends no deadline. It
+  previously made every request fail at once.
 - `YahooFrontendApiClient` rejects a negative or `NaN` `timeoutMs` when it is
   created. Such values previously made every request fail.
+- A frontend response body that fails mid-read is now reported with
+  `kind: 'network'` and the message "Frontend API response could not be
+  read", instead of as invalid JSON.
 
 ## [2.3.1] - 2026-12-08
 

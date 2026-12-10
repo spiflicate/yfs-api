@@ -118,9 +118,11 @@ function isAllowlistedWrite(
  *   headers); nothing was sent.
  * - `timeout`: the deadline (`timeoutMs`, or a timeout `signal`) expired.
  * - `aborted`: the caller's `signal` was aborted.
- * - `network`: `fetch` threw for any other reason, such as DNS or a reset.
+ * - `network`: `fetch` or the body read failed for any other reason, such as
+ *   DNS or a connection reset.
  * - `http`: Yahoo answered with a non-2xx status.
- * - `parse`: the response body could not be parsed, or lacked a write crumb.
+ * - `parse`: the response body was read but could not be parsed, or lacked a
+ *   write crumb.
  */
 export type FrontendApiErrorKind =
    | 'route'
@@ -142,6 +144,12 @@ export class FrontendApiError extends Error {
    readonly status?: number;
    readonly route: string;
    readonly kind: FrontendApiErrorKind;
+   /**
+    * The underlying error, such as the one thrown by `fetch`. Declared here so
+    * the type is visible without `lib.es2022.error`; `declare` emits no field
+    * that would overwrite the value set by `super`.
+    */
+   declare readonly cause?: unknown;
    /** Seconds from the `Retry-After` header of an HTTP error, when present. */
    readonly retryAfter?: number;
 
@@ -173,7 +181,7 @@ const YAHOO_THROTTLE_STATUS = 999;
  */
 export function isFrontendRateLimited(
    error: unknown,
-): error is FrontendApiError {
+): error is FrontendApiError & { kind: 'http'; status: 429 | 999 } {
    return (
       error instanceof FrontendApiError &&
       error.kind === 'http' &&
@@ -181,11 +189,16 @@ export function isFrontendRateLimited(
    );
 }
 
-/** Parses `Retry-After` as delta-seconds or an HTTP date, in seconds. */
+/**
+ * Parses `Retry-After` as delta-seconds or an HTTP date, in seconds. Anything
+ * else is ignored: `Date.parse` would otherwise read `-5` or `5.5` as a past
+ * date, which means "retry now".
+ */
 function parseRetryAfter(value: string | null): number | undefined {
    if (value === null) return undefined;
    const trimmed = value.trim();
    if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
+   if (!/^[A-Za-z]{3}, /.test(trimmed)) return undefined;
    const timestamp = Date.parse(trimmed);
    if (!Number.isFinite(timestamp)) return undefined;
    return Math.max(0, Math.ceil((timestamp - Date.now()) / 1000));
@@ -490,21 +503,28 @@ export class YahooFrontendApiClient {
       }
       if (response.status === 204) return undefined;
 
+      let body: string;
+      try {
+         body = await response.text();
+      } catch (error) {
+         throw new FrontendApiError(
+            `Frontend API response could not be read: ${error instanceof Error ? error.message : 'unknown error'}`,
+            resolved.path,
+            response.status,
+            { kind: failureKind(error, signal), cause: error },
+         );
+      }
+
       try {
          const contentType = response.headers.get('content-type') ?? '';
-         if (contentType.includes('xml')) {
-            return parseYahooXML<T>(await response.text());
-         }
-         return (await response.json()) as T;
+         if (contentType.includes('xml')) return parseYahooXML<T>(body);
+         return JSON.parse(body) as T;
       } catch (error) {
-         const kind = signal?.aborted
-            ? failureKind(error, signal)
-            : 'parse';
          throw new FrontendApiError(
             `Frontend API returned invalid JSON: ${error instanceof Error ? error.message : 'unknown error'}`,
             resolved.path,
             response.status,
-            { kind, cause: error },
+            { kind: 'parse', cause: error },
          );
       }
    }

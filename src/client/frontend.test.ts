@@ -672,6 +672,138 @@ describe('Yahoo frontend API adapter: fetch, errors, and timeout contract', () =
       expect(isFrontendRateLimited(new Error('HTTP 429'))).toBe(false);
    });
 
+   test('narrows only rate-limited errors, leaving other frontend errors typed', async () => {
+      const error: unknown = await rejection(
+         new YahooFrontendApiClient({
+            fetch: async () => new Response('', { status: 503 }),
+         }).get('/fantasy/v2/game/nhl'),
+      );
+      let status: number | undefined;
+      if (error instanceof FrontendApiError) {
+         if (isFrontendRateLimited(error)) {
+            const limited: 429 | 999 = error.status;
+            status = limited;
+         } else {
+            // Fails to type-check if the guard narrows the else branch to never.
+            status = error.status;
+         }
+      }
+      expect(status).toBe(503);
+   });
+
+   test('ignores a malformed Retry-After header', async () => {
+      for (const value of ['-5', '5.5', 'soon']) {
+         const error = await rejection(
+            new YahooFrontendApiClient({
+               fetch: async () =>
+                  new Response('', {
+                     status: 429,
+                     headers: { 'Retry-After': value },
+                  }),
+            }).get('/fantasy/v2/game/nhl'),
+         );
+         expect(error.retryAfter).toBeUndefined();
+      }
+   });
+
+   test('reports a body that fails mid-read as a network error', async () => {
+      const failure = new TypeError('socket hang up');
+      const client = new YahooFrontendApiClient({
+         fetch: async () =>
+            new Response(
+               new ReadableStream({
+                  pull(controller) {
+                     controller.error(failure);
+                  },
+               }),
+               { headers: { 'content-type': 'application/json' } },
+            ),
+      });
+
+      const error = await rejection(client.get('/fantasy/v3/getCrumb'));
+      expect(error).toMatchObject({ kind: 'network', status: 200 });
+      expect(error.message).toBe(
+         'Frontend API response could not be read: socket hang up',
+      );
+      expect(error.cause).toBe(failure);
+   });
+
+   test('reports a deadline that expires while reading the body as a timeout', async () => {
+      const client = new YahooFrontendApiClient({
+         timeoutMs: 1,
+         fetch: async (_url, init) =>
+            new Response(
+               new ReadableStream({
+                  start(controller) {
+                     init?.signal?.addEventListener('abort', () =>
+                        controller.error(init.signal?.reason),
+                     );
+                  },
+               }),
+               { headers: { 'content-type': 'application/json' } },
+            ),
+      });
+
+      await expect(
+         rejection(client.get('/fantasy/v3/getCrumb')),
+      ).resolves.toMatchObject({ kind: 'timeout', status: 200 });
+   });
+
+   test('reports a TimeoutError thrown by a fetch wrapper as a timeout', async () => {
+      const client = new YahooFrontendApiClient({
+         timeoutMs: 0,
+         fetch: async () => {
+            throw new DOMException('attempt timed out', 'TimeoutError');
+         },
+      });
+
+      await expect(
+         rejection(client.get('/fantasy/v2/game/nhl')),
+      ).resolves.toMatchObject({ kind: 'timeout' });
+   });
+
+   test('shares one deadline between the write crumb and the write', async () => {
+      const signals: Array<AbortSignal | null | undefined> = [];
+      const client = new YahooFrontendApiClient({
+         authentication: 'browser-session',
+         session: { cookieHeader: 'session=secret' },
+         timeoutMs: 1,
+         fetch: (_url, init) => {
+            signals.push(init?.signal);
+            return new Promise<Response>((_resolve, reject) => {
+               init?.signal?.addEventListener('abort', () =>
+                  reject(init.signal?.reason),
+               );
+            });
+         },
+      });
+
+      const error = await rejection(
+         client.put('/fantasy/v2/team/223.l.1.t.1/roster', '<roster/>'),
+      );
+      expect(error).toMatchObject({
+         kind: 'timeout',
+         route: '/fantasy/v3/getCrumb',
+      });
+      expect(signals).toHaveLength(1);
+
+      const shared: Array<AbortSignal | null | undefined> = [];
+      const writer = new YahooFrontendApiClient({
+         authentication: 'browser-session',
+         session: { cookieHeader: 'session=secret' },
+         fetch: async (url, init) => {
+            shared.push(init?.signal);
+            return url.pathname === '/fantasy/v3/getCrumb'
+               ? Response.json({ service: { crumb: 'c' } })
+               : Response.json({});
+         },
+      });
+      await writer.put('/fantasy/v2/team/223.l.1.t.1/roster', '<roster/>');
+      expect(shared).toHaveLength(2);
+      expect(shared[0]).toBeInstanceOf(AbortSignal);
+      expect(shared[1]).toBe(shared[0]);
+   });
+
    test('keeps the 2.3 constructor signature', () => {
       const error = new FrontendApiError('failed', '/fantasy/v2/game', 502);
       expect(error).toMatchObject({
