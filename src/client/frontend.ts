@@ -36,7 +36,19 @@ export interface BrowserSession {
 export interface FrontendApiClientOptions {
    authentication?: FrontendAuthentication;
    session?: BrowserSession;
+   /**
+    * Deadline in milliseconds for one client call (default `20_000`). It is a
+    * single `AbortSignal` passed to `fetch`, so with a retrying `fetch`
+    * wrapper it covers every attempt and backoff sleep, and for writes it also
+    * covers the crumb request. `0` or `Infinity` sends no deadline; the
+    * wrapper then owns per-attempt timeouts. Ignored when a request supplies
+    * its own `signal`.
+    */
    timeoutMs?: number;
+   /**
+    * Replaces the global `fetch`, for example with a retrying wrapper. The
+    * adapter itself never retries.
+    */
    fetch?: FetchLike;
 }
 
@@ -98,16 +110,119 @@ function isAllowlistedWrite(
    );
 }
 
+/**
+ * Why a frontend request failed.
+ *
+ * - `route`: the route was rejected locally; nothing was sent.
+ * - `request`: the request was rejected locally (authentication mode or
+ *   headers); nothing was sent.
+ * - `timeout`: the deadline (`timeoutMs`, or a timeout `signal`) expired.
+ * - `aborted`: the caller's `signal` was aborted.
+ * - `network`: `fetch` or the body read failed for any other reason, such as
+ *   DNS or a connection reset.
+ * - `http`: Yahoo answered with a non-2xx status.
+ * - `parse`: the response body was read but could not be parsed, or lacked a
+ *   write crumb.
+ */
+export type FrontendApiErrorKind =
+   | 'route'
+   | 'request'
+   | 'timeout'
+   | 'aborted'
+   | 'network'
+   | 'http'
+   | 'parse';
+
+export interface FrontendApiErrorOptions {
+   kind?: FrontendApiErrorKind;
+   cause?: unknown;
+   /** Seconds from the `Retry-After` response header. */
+   retryAfter?: number;
+}
+
 export class FrontendApiError extends Error {
    readonly status?: number;
    readonly route: string;
+   readonly kind: FrontendApiErrorKind;
+   /**
+    * The underlying error, such as the one thrown by `fetch`. Declared here so
+    * the type is visible without `lib.es2022.error`; `declare` emits no field
+    * that would overwrite the value set by `super`.
+    */
+   declare readonly cause?: unknown;
+   /** Seconds from the `Retry-After` header of an HTTP error, when present. */
+   readonly retryAfter?: number;
 
-   constructor(message: string, route: string, status?: number) {
-      super(message);
+   constructor(
+      message: string,
+      route: string,
+      status?: number,
+      options: FrontendApiErrorOptions = {},
+   ) {
+      super(
+         message,
+         'cause' in options ? { cause: options.cause } : undefined,
+      );
       this.name = 'FrontendApiError';
       this.route = route;
       this.status = status;
+      this.kind =
+         options.kind ?? (status === undefined ? 'request' : 'http');
+      this.retryAfter = options.retryAfter;
    }
+}
+
+/** Yahoo's non-standard throttling status. */
+const YAHOO_THROTTLE_STATUS = 999;
+
+/**
+ * True for a frontend HTTP error that signals throttling: `429`, or Yahoo's
+ * non-standard `999`. Treat `999` as a long back-off, not an immediate retry.
+ */
+export function isFrontendRateLimited(
+   error: unknown,
+): error is FrontendApiError & { kind: 'http'; status: 429 | 999 } {
+   return (
+      error instanceof FrontendApiError &&
+      error.kind === 'http' &&
+      (error.status === 429 || error.status === YAHOO_THROTTLE_STATUS)
+   );
+}
+
+/**
+ * Parses `Retry-After` as delta-seconds or an HTTP date, in seconds. Anything
+ * else is ignored: `Date.parse` would otherwise read `-5` or `5.5` as a past
+ * date, which means "retry now".
+ */
+function parseRetryAfter(value: string | null): number | undefined {
+   if (value === null) return undefined;
+   const trimmed = value.trim();
+   if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
+   if (!/^[A-Za-z]{3}, /.test(trimmed)) return undefined;
+   const timestamp = Date.parse(trimmed);
+   if (!Number.isFinite(timestamp)) return undefined;
+   return Math.max(0, Math.ceil((timestamp - Date.now()) / 1000));
+}
+
+function isNamedError(error: unknown, name: string): boolean {
+   return (
+      typeof error === 'object' &&
+      error !== null &&
+      'name' in error &&
+      error.name === name
+   );
+}
+
+/** Classifies a thrown `fetch` or body read using the request's signal. */
+function failureKind(
+   error: unknown,
+   signal: AbortSignal | undefined,
+): 'timeout' | 'aborted' | 'network' {
+   const reason = signal?.aborted ? signal.reason : error;
+   if (isNamedError(reason, 'TimeoutError')) return 'timeout';
+   if (signal?.aborted || isNamedError(error, 'AbortError'))
+      return 'aborted';
+   return 'network';
 }
 
 function normalizePath(route: string): string {
@@ -116,6 +231,8 @@ function normalizePath(route: string): string {
       throw new FrontendApiError(
          'Frontend routes must be relative paths',
          route,
+         undefined,
+         { kind: 'route' },
       );
    }
    return `${url.pathname}${url.search}`;
@@ -135,6 +252,8 @@ function routeHost(
          throw new FrontendApiError(
             'Frontend v3 routes are read-only',
             pathname,
+            undefined,
+            { kind: 'route' },
          );
       }
       return 'neutral';
@@ -145,6 +264,8 @@ function routeHost(
          throw new FrontendApiError(
             'Frontend write route is not in the write allowlist',
             pathname,
+            undefined,
+            { kind: 'route' },
          );
       }
       return 'readWrite';
@@ -152,6 +273,8 @@ function routeHost(
    throw new FrontendApiError(
       'Frontend routes must target /fantasy/v2 or /fantasy/v3',
       pathname,
+      undefined,
+      { kind: 'route' },
    );
 }
 
@@ -220,7 +343,13 @@ export class YahooFrontendApiClient {
       this.authentication = options.authentication ?? 'public';
       this.session = options.session;
       this.timeoutMs = options.timeoutMs ?? 20_000;
-      this.fetcher = options.fetch ?? globalThis.fetch;
+      if (Number.isNaN(this.timeoutMs) || this.timeoutMs < 0) {
+         throw new Error('timeoutMs must be a non-negative number');
+      }
+      // Never call the global fetch as a method: workerd rejects a foreign
+      // `this` with "Illegal invocation".
+      this.fetcher =
+         options.fetch ?? ((input, init) => globalThis.fetch(input, init));
 
       if (this.authentication === 'browser-session') {
          if (!this.session) {
@@ -333,12 +462,9 @@ export class YahooFrontendApiClient {
                : 'application/json';
       }
 
-      const signal = options.signal ?? AbortSignal.timeout(this.timeoutMs);
-      const init: RequestInit = {
-         method,
-         headers,
-         signal,
-      };
+      const signal = options.signal ?? this.deadline();
+      const init: RequestInit = { method, headers };
+      if (signal) init.signal = signal;
       if (options.body !== undefined) {
          init.body =
             typeof options.body === 'string'
@@ -358,35 +484,65 @@ export class YahooFrontendApiClient {
          throw new FrontendApiError(
             `Frontend API request failed: ${error instanceof Error ? error.message : 'unknown error'}`,
             resolved.path,
+            undefined,
+            { kind: failureKind(error, signal), cause: error },
          );
       }
 
       if (!response.ok) {
+         const retryAfter = parseRetryAfter(
+            response.headers.get('retry-after'),
+         );
          const description = await yahooErrorDescription(response);
          throw new FrontendApiError(
             `Frontend API request failed with HTTP ${response.status}${description ? `: ${description}` : ''}`,
             resolved.path,
             response.status,
+            { kind: 'http', retryAfter },
          );
       }
       if (response.status === 204) return undefined;
 
+      let body: string;
+      try {
+         body = await response.text();
+      } catch (error) {
+         throw new FrontendApiError(
+            `Frontend API response could not be read: ${error instanceof Error ? error.message : 'unknown error'}`,
+            resolved.path,
+            response.status,
+            { kind: failureKind(error, signal), cause: error },
+         );
+      }
+
       try {
          const contentType = response.headers.get('content-type') ?? '';
-         if (contentType.includes('xml')) {
-            return parseYahooXML<T>(await response.text());
-         }
-         return (await response.json()) as T;
+         if (contentType.includes('xml')) return parseYahooXML<T>(body);
+         return JSON.parse(body) as T;
       } catch (error) {
          throw new FrontendApiError(
             `Frontend API returned invalid JSON: ${error instanceof Error ? error.message : 'unknown error'}`,
             resolved.path,
             response.status,
+            { kind: 'parse', cause: error },
          );
       }
    }
 
-   private async fetchWriteCrumb(signal: AbortSignal): Promise<string> {
+   /** The client deadline, or none when `timeoutMs` is `0` or `Infinity`. */
+   private deadline(): AbortSignal | undefined {
+      if (
+         this.timeoutMs === 0 ||
+         this.timeoutMs === Number.POSITIVE_INFINITY
+      ) {
+         return undefined;
+      }
+      return AbortSignal.timeout(this.timeoutMs);
+   }
+
+   private async fetchWriteCrumb(
+      signal: AbortSignal | undefined,
+   ): Promise<string> {
       const route = '/fantasy/v3/getCrumb';
       const response = await this.get<unknown>(route, {
          access: 'private',
@@ -398,6 +554,8 @@ export class YahooFrontendApiClient {
          throw new FrontendApiError(
             'Yahoo did not provide a write crumb for this browser session',
             route,
+            undefined,
+            { kind: 'parse' },
          );
       }
       return crumb;

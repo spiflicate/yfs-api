@@ -67,6 +67,8 @@ export {
 export type {
    BrowserSession,
    FrontendApiClientOptions,
+   FrontendApiErrorKind,
+   FrontendApiErrorOptions,
    FrontendApiHost,
    FrontendAuthentication,
    FrontendHttpMethod,
@@ -80,6 +82,7 @@ export {
    createFrontendApi,
    FRONTEND_API_ORIGINS,
    FrontendApiError,
+   isFrontendRateLimited,
    resolveFrontendRoute,
    YahooFrontendApiClient,
 } from './client/frontend.js';

@@ -74,6 +74,51 @@ Reads are not allowlisted; writes are.
 does not model, such as the top-level
 `transactions;transaction_keys=...` collection.
 
+## Errors
+
+Every adapter failure is a `FrontendApiError` with `route`, an HTTP `status`
+when Yahoo answered, and a `kind`:
+
+| `kind`    | Meaning                                                              |
+| --------- | -------------------------------------------------------------------- |
+| `route`   | The route was rejected locally; nothing was sent.                    |
+| `request` | The request was rejected locally (authentication mode or headers).   |
+| `timeout` | The deadline (`timeoutMs`, or a timeout `signal`) expired.           |
+| `aborted` | The caller's `signal` was aborted.                                   |
+| `network` | `fetch` or the body read failed for another reason, such as DNS.     |
+| `http`    | Yahoo answered with a non-2xx status.                                |
+| `parse`   | The body was read but not parsed, or Yahoo returned no write crumb.  |
+
+When `fetch`, the body read, or parsing throws, the original error is kept as
+`cause`. HTTP errors carry `retryAfter` in seconds when Yahoo sends a
+`Retry-After` header as delta-seconds or an HTTP date; other values are
+ignored.
+`isFrontendRateLimited(error)` is true for HTTP `429` and for Yahoo's
+non-standard `999` throttling status.
+
+## Timeouts and retries
+
+The adapter never retries. `timeoutMs` (default `20000`) is one deadline for a
+whole client call: it is a single `AbortSignal` passed to `fetch`, so a
+custom `fetch` that retries spends that one deadline on every attempt and
+every backoff sleep, and a write's crumb request shares the deadline with the
+write. Once the deadline expires the call fails with `kind: 'timeout'` and no
+`status`, even if a wrapper was waiting out a `Retry-After`.
+
+- Set `timeoutMs: 0` (or `Infinity`) to send no deadline, and let the `fetch`
+  wrapper set a per-attempt timeout. Negative or `NaN` values are rejected
+  when the client is created.
+- A request `signal` replaces the `timeoutMs` deadline for that call.
+- The default `fetch` is the global `fetch`, called unbound, so it works in
+  Cloudflare Workers.
+
+To retry, pass a wrapped `fetch`. A reasonable policy: retry `5xx`, `429`, and
+network errors with jittered exponential backoff; honor `Retry-After` up to a
+cap; and give Yahoo's `999` at most one late retry (around 10 seconds), never
+an immediate one. [`examples/08-frontend-retrying-fetch.ts`](../examples/08-frontend-retrying-fetch.ts)
+implements that policy. Built-in retries, if ever added, will be opt-in so they
+do not multiply with a wrapper's retries.
+
 ## Route evidence
 
 Which routes have been verified live against the frontend hosts is recorded
